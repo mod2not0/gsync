@@ -10,7 +10,7 @@ import org.json.*;
 
 final class Drive {
     static final String FOLDER="application/vnd.google-apps.folder";
-    static final String FILE_FIELDS="id,name,mimeType,sha256Checksum,trashed,parents";
+    static final String FILE_FIELDS="id,name,mimeType,sha256Checksum,trashed,parents,appProperties";
     private static final String API="https://www.googleapis.com/drive/v3/";
     private static final MediaType JSON=MediaType.get("application/json; charset=utf-8");
     private final OkHttpClient http = new OkHttpClient.Builder()
@@ -75,18 +75,79 @@ final class Drive {
     List<JSONObject> children(String parent) throws IOException, JSONException {
         return list("trashed = false and '"+parent+"' in parents");
     }
-    JSONObject mkdir(String parent,String name,String pair) throws IOException, JSONException {
+    static final class LayoutError extends IOException {
+        LayoutError(String message){super(message);}
+    }
+    static final class Destination {
+        final String id,path;
+        Destination(String i,String p){id=i;path=p;}
+    }
+    private static String marker(JSONObject folder,String key) {
+        JSONObject properties=folder.optJSONObject("appProperties");
+        return properties==null?"":properties.optString(key,"");
+    }
+    static boolean isPairContainer(JSONObject f) {
+        return FOLDER.equals(f.optString("mimeType")) && DriveLayout.isContainer(marker(f,DriveLayout.ROLE_KEY));
+    }
+    private static String quote(String s) {
+        return "'"+s.replace("\\","\\\\").replace("'","\\'")+"'";
+    }
+    private static String has(String key,String value){
+        return "appProperties has { key="+quote(key)+" and value="+quote(value)+" }";
+    }
+    private List<JSONObject> folders(String parent,String filter) throws IOException,JSONException {
+        return list("trashed = false and "+quote(parent)+" in parents and mimeType = "+quote(FOLDER)
+            +(filter.isEmpty()?"":" and "+filter));
+    }
+    JSONObject mkdir(String parent,String name,String pair) throws IOException,JSONException {
+        return mkdir(parent,name,pair,null);
+    }
+    private JSONObject mkdir(String parent,String name,String pair,String role) throws IOException,JSONException {
         JSONObject o=new JSONObject().put("name",name).put("mimeType",FOLDER);
         if(parent!=null) o.put("parents",new JSONArray().put(parent));
-        if(pair!=null) o.put("appProperties",new JSONObject().put("gsyncPair",pair));
+        JSONObject props=new JSONObject();
+        if(pair!=null) props.put(DriveLayout.PAIR_KEY,pair);
+        if(role!=null) props.put(DriveLayout.ROLE_KEY,role);
+        if(props.length()>0) o.put("appProperties",props);
         return data(request(API+"files?fields="+q(FILE_FIELDS)).post(json(o)).build());
     }
-    String root(String name,String pair) throws IOException, JSONException {
-        List<JSONObject> found=list("trashed = false and 'root' in parents and mimeType = '"+FOLDER+
-           "' and appProperties has { key='gsyncPair' and value='"+pair+"' }");
-        if(found.size()>1) throw new IOException("Duplicate GSync folders");
-        if(!found.isEmpty()) return found.get(0).getString("id");
-        return mkdir(null,name,pair).getString("id");
+    private JSONObject single(List<JSONObject> folders,String message) throws LayoutError {
+        if(folders.size()>1)throw new LayoutError(message);
+        return folders.isEmpty()?null:folders.get(0);
+    }
+    private JSONObject anchor() throws IOException,JSONException {
+        JSONObject generated=single(folders("root",has(DriveLayout.ROLE_KEY,DriveLayout.ROLE_ROOT)),
+            "More than one managed GSync root exists. Check Drive before adding a pair.");
+        if(generated!=null)return generated;
+        List<JSONObject> named=folders("root","name = "+quote(DriveLayout.ROOT_NAME));
+        List<JSONObject> appOwned=new ArrayList<>();
+        for(JSONObject f:named)if(DriveLayout.canReuseRoot(f.optString("name"),
+            marker(f,DriveLayout.ROLE_KEY),marker(f,DriveLayout.PAIR_KEY)))appOwned.add(f);
+        JSONObject legacy=single(appOwned,"More than one original GSync root exists. Check Drive before adding a pair.");
+        if(legacy!=null)return legacy;
+        if(!named.isEmpty())throw new LayoutError("A different folder named GSync already exists. No backup folder was created.");
+        return mkdir("root",DriveLayout.ROOT_NAME,null,DriveLayout.ROLE_ROOT);
+    }
+    Destination pairFolder(String localLabel,String pair) throws IOException,JSONException {
+        String pairFilter=has(DriveLayout.PAIR_KEY,pair);
+        JSONObject old=single(folders("root",pairFilter),"More than one previous Drive folder matches this pair.");
+        if(old!=null)return new Destination(old.getString("id"),old.getString("name"));
+        JSONObject root=anchor();
+        String rootId=root.getString("id");
+        JSONObject backup=single(folders(rootId,has(DriveLayout.ROLE_KEY,DriveLayout.ROLE_CONTAINER)),
+            "More than one managed backup container exists. Check Drive before adding a pair.");
+        if(backup==null){
+            Set<String> names=new HashSet<>();
+            for(JSONObject child:children(rootId))names.add(child.getString("name"));
+            String candidate=DriveLayout.PREFERRED_CONTAINER;
+            if(names.contains(candidate))candidate=DriveLayout.FALLBACK_CONTAINER;
+            if(names.contains(candidate))throw new LayoutError("Both GSync backup container names are in use. No files were moved.");
+            backup=mkdir(rootId,candidate,null,DriveLayout.ROLE_CONTAINER);
+        }
+        String containerId=backup.getString("id");
+        JSONObject destination=single(folders(containerId,pairFilter),"More than one Drive folder matches this pair.");
+        if(destination==null)destination=mkdir(containerId,DriveLayout.pairLabel(localLabel,pair),pair);
+        return new Destination(destination.getString("id"),root.getString("name")+" / "+backup.getString("name")+" / "+destination.getString("name"));
     }
     JSONObject upload(String parent,String name,String type,String old,File source,java.util.function.Consumer<String> progress) throws IOException,JSONException {
         if(type==null || !type.matches("[A-Za-z0-9.+_-]+/[A-Za-z0-9.+_-]+")) type="application/octet-stream";

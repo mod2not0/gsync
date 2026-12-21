@@ -3,6 +3,9 @@ package app.gsync;
 import android.app.*;
 import android.content.*;
 import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.content.res.ColorStateList;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
@@ -27,7 +30,13 @@ public final class MainActivity extends Activity {
     private PairStore store;
     private String current, authPair;
     private List<String> shownIds=new ArrayList<>();
-    private Spinner folders;
+    private LinearLayout folders, details, settingsPanel, settingsActions;
+    private Button settingsToggle;
+    private final List<LinearLayout> folderCards=new ArrayList<>();
+    private final List<TextView> folderBadges=new ArrayList<>();
+    private boolean settingsOpen;
+    private static final int BG=0xff111820, CARD=0xff1D2833, ACTIVE=0xff253B45,
+        TEXT=0xffE6EEF5, SUB=0xffAEC2D0, ACCENT=0xff95F3DB;
     private TextView status,picked,connected;
     private Button sync,connect,remove,logs,all,stop;
     private Switch twoWay,automatic,wifi,audio;
@@ -52,56 +61,55 @@ public final class MainActivity extends Activity {
         }
         authPair=saved==null?null:saved.getString("authPair");
         ScrollView outer=new ScrollView(this);
-        outer.setFillViewport(true);
-        outer.setBackgroundColor(Color.rgb(18,24,32));
-        LinearLayout layout=new LinearLayout(this);
-        layout.setOrientation(LinearLayout.VERTICAL);
+        outer.setFillViewport(true);outer.setBackgroundColor(BG);
+        LinearLayout layout=column();
         int pad=dp(20);
         int top=getResources().getIdentifier("status_bar_height","dimen","android");
         int bottom=getResources().getIdentifier("navigation_bar_height","dimen","android");
         layout.setPadding(pad,pad+(top>0?getResources().getDimensionPixelSize(top):0),
             pad,pad+(bottom>0?getResources().getDimensionPixelSize(bottom):0));
         outer.addView(layout);
-        text(layout,"GSync",32);
-        text(layout,"Android folders → Google Drive",17);
-        folders=new Spinner(this);
-        folders.setContentDescription("Folder pair");
-        layout.addView(folders,new LinearLayout.LayoutParams(-1,dp(48)));
-        folders.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){
-            @Override public void onNothingSelected(android.widget.AdapterView<?> parent){}
-            @Override public void onItemSelected(android.widget.AdapterView<?> parent,View view,int position,long id){
-                if(!rendering && position>=0 && position<shownIds.size()){
-                    current=shownIds.get(position); store.select(current); draw();
-                }
-            }
-        });
-        button(layout,"Add Android folder").setOnClickListener(v->{
-            Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
-            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION|
-                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-            startActivityForResult(i,PICK);
-        });
-        picked=text(layout,"",14);
-        connected=text(layout,"",14);
-        connect=button(layout,"Connect Google Drive");
-        connect.setOnClickListener(v->authorize());
-        twoWay=toggle(layout,"Two-Way","twoWay",false);
-        text(layout,"Two-Way copies new files and edits both ways. It does not mirror deletions. Google asks for wider Drive access; the app only syncs its paired folder.",13);
-        audio=toggle(layout,"Audio files only","audio",false);
-        automatic=toggle(layout,"Automatic sync (about hourly)","automatic",false);
-        wifi=toggle(layout,"Unmetered connections only","wifi",true);
-        sync=button(layout,"Sync selected folder");
-        sync.setOnClickListener(v->enqueue(current));
-        all=button(layout,"Sync all folders");
-        all.setOnClickListener(v->{for(String id:store.ids()) enqueue(id);});
-        stop=button(layout,"Cancel current sync");
-        stop.setOnClickListener(v->cancelCurrent());
-        status=text(layout,"",16);
-        status.setTextIsSelectable(true);
-        logs=button(layout,"View sync log");
-        logs.setOnClickListener(v->showLog());
-        remove=button(layout,"Remove selected folder pair");
-        remove.setOnClickListener(v->removePair());
+
+        LinearLayout header=new LinearLayout(this);header.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView icon=new ImageView(this);icon.setImageResource(R.mipmap.ic_launcher);
+        icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        header.addView(icon,new LinearLayout.LayoutParams(dp(54),dp(54)));
+        LinearLayout wordmark=column();wordmark.setPadding(dp(12),0,0,0);header.addView(wordmark);
+        TextView title=text(wordmark,"GSync",29);title.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
+        TextView sub=text(wordmark,"Folder backup for Google Drive",13);sub.setTextColor(SUB);
+        layout.addView(header);
+        space(layout,18);
+
+        TextView foldersHeading=text(layout,"FOLDER PAIRS",13);
+        foldersHeading.setLetterSpacing(0.11f);foldersHeading.setTextColor(SUB);
+        folders=column();layout.addView(folders);
+        LinearLayout toolbar=new LinearLayout(this);layout.addView(toolbar);
+        Button add=action(toolbar,"＋ Add folder",false);add.setOnClickListener(v->chooseFolder());
+        all=action(toolbar,"Sync all",false);
+        all.setOnClickListener(v->{for(String id:store.ids())enqueue(id);});
+
+        details=panel(layout);details.setPadding(dp(16),dp(12),dp(16),dp(10));
+        picked=text(details,"",19);picked.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
+        connected=text(details,"",13);connected.setTextColor(SUB);
+        status=text(details,"",15);status.setTextIsSelectable(true);
+        sync=action(details,"Sync now",true);
+        sync.setOnClickListener(v->{SharedPreferences p=prefs();if(p==null)return;
+            if(p.getBoolean("connected",false))enqueue(current);else authorize();});
+        settingsActions=new LinearLayout(this);details.addView(settingsActions);
+        logs=action(settingsActions,"View log",false);logs.setOnClickListener(v->showLog());
+        settingsToggle=action(settingsActions,"Pair settings",false);
+        settingsToggle.setOnClickListener(v->{settingsOpen=!settingsOpen;draw();});
+
+        settingsPanel=panel(layout);settingsPanel.setPadding(dp(16),dp(8),dp(16),dp(12));
+        connect=action(settingsPanel,"Reconnect Google Drive",false);connect.setOnClickListener(v->authorize());
+        twoWay=toggle(settingsPanel,"Two-way sync","twoWay",false);
+        TextView info=text(settingsPanel,"Copies new files and one-sided edits both ways. Does not mirror deletions.",13);info.setTextColor(SUB);
+        audio=toggle(settingsPanel,"Audio files only","audio",false);
+        automatic=toggle(settingsPanel,"Automatic sync","automatic",false);
+        wifi=toggle(settingsPanel,"Unmetered connections only","wifi",true);
+        stop=action(settingsPanel,"Cancel sync and pause this pair",false);stop.setOnClickListener(v->cancelCurrent());
+        remove=action(settingsPanel,"Remove folder pair",false);remove.setOnClickListener(v->removePair());
+
         setContentView(outer);
         refreshList();
         for(String id:store.ids()) schedule(id);
@@ -112,13 +120,43 @@ public final class MainActivity extends Activity {
     @Override protected void onResume(){super.onResume();handler.post(tick);}
     @Override protected void onPause(){handler.removeCallbacks(tick);super.onPause();}
     private int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
+    private void chooseFolder(){
+        Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION|
+            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        startActivityForResult(i,PICK);
+    }
+    private LinearLayout column(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.VERTICAL);return l;}
+    private void space(LinearLayout parent,int n){parent.addView(new View(this),new LinearLayout.LayoutParams(1,dp(n)));}
+    private GradientDrawable rounded(int color,int stroke){
+        GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(16));
+        if(stroke!=0)d.setStroke(dp(1),stroke);return d;
+    }
+    private LinearLayout panel(LinearLayout parent){
+        LinearLayout child=column();child.setBackground(rounded(CARD,0));
+        LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,-2);p.topMargin=dp(12);parent.addView(child,p);
+        return child;
+    }
     private TextView text(LinearLayout h,String s,int size){
-        TextView t=new TextView(this);
-        t.setText(s);t.setTextSize(size);t.setTextColor(Color.rgb(220,231,242));
+        TextView t=new TextView(this);t.setText(s);t.setTextSize(size);t.setTextColor(TEXT);
         t.setPadding(0,dp(4),0,dp(6));h.addView(t);return t;
     }
-    private Button button(LinearLayout h,String s){
-        Button b=new Button(this);b.setText(s);b.setAllCaps(false);h.addView(b);return b;
+    private Button action(LinearLayout h,String label,boolean primary){
+        Button b=new Button(this);b.setText(label);b.setAllCaps(false);b.setTextSize(14);b.setMinHeight(dp(48));
+        int[][] states={{-android.R.attr.state_enabled},{}};
+        b.setTextColor(new ColorStateList(states,new int[]{0xff8798A4,primary?0xff0E2621:ACCENT}));
+        GradientDrawable face=rounded(primary?ACCENT:Color.TRANSPARENT,0);
+        b.setBackground(new android.graphics.drawable.RippleDrawable(ColorStateList.valueOf(0x258AE9D0),face,rounded(Color.WHITE,0)));
+        b.setPadding(dp(8),0,dp(8),0);
+        LinearLayout.LayoutParams lp=h.getOrientation()==LinearLayout.HORIZONTAL?
+            new LinearLayout.LayoutParams(0,dp(48),1):new LinearLayout.LayoutParams(-1,dp(48));
+        lp.topMargin=dp(4);h.addView(b,lp);return b;
+    }
+    private String label(SharedPreferences p){
+        String path=p.getString("label","Folder");
+        int i=Math.max(path.lastIndexOf('/'),path.lastIndexOf(':'));
+        String name=path.substring(i+1);
+        return name.isEmpty()?"Phone storage":name;
     }
     private Switch toggle(LinearLayout h,String s,String key,boolean fallback){
         Switch w=new Switch(this);w.setText(s);w.setMinHeight(dp(44));w.setTextColor(Color.WHITE);h.addView(w);
@@ -134,30 +172,54 @@ public final class MainActivity extends Activity {
         });return w;
     }
     private void refreshList(){
-        rendering=true;
-        try {
-            shownIds=store.ids();
-            current=store.selected();
-            List<String> labels=new ArrayList<>();
-            for(String id:shownIds) labels.add(store.pair(id).getString("label","Folder"));
-            if(labels.isEmpty()) labels.add("No folder pairs");
-            ArrayAdapter<String> a=new ArrayAdapter<>(this, android.R.layout.simple_spinner_item,labels);
-            a.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-            folders.setAdapter(a);
-            if(current!=null) folders.setSelection(shownIds.indexOf(current));
-        } finally { rendering=false; }
+        shownIds=store.ids();current=store.selected();settingsOpen=false;
+        folders.removeAllViews();folderCards.clear();folderBadges.clear();
+        if(shownIds.isEmpty()){
+            LinearLayout empty=panel(folders);empty.setPadding(dp(14),dp(10),dp(14),dp(10));
+            text(empty,"No folders added yet",16);
+            text(empty,"Choose a folder on your phone to start a backup.",14).setTextColor(SUB);
+        }
+        for(String id:shownIds){
+            SharedPreferences p=store.pair(id);
+            LinearLayout row=panel(folders);
+            row.setPadding(dp(14),dp(8),dp(14),dp(8));row.setFocusable(true);
+            row.setOnClickListener(v->{current=id;store.select(id);settingsOpen=false;draw();});
+            TextView name=text(row,label(p),17);name.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
+            TextView sub=text(row,"",13);sub.setTextColor(SUB);
+            folderCards.add(row);folderBadges.add(sub);
+        }
         draw();
     }
     private void draw(){
-        SharedPreferences p=prefs();boolean has=p!=null, running=has&&SyncWorker.busy(current);
+        SharedPreferences p=prefs();
+        boolean has=p!=null,running=has&&SyncWorker.busy(current),linked=has&&p.getBoolean("connected",false);
         rendering=true;
-        try {
-            picked.setText(has?"Phone: "+p.getString("label","Selected folder"):"Choose a phone folder to start.");
-            connected.setText(has?(p.getBoolean("connected",false)?"Drive: My Drive / "+p.getString("driveLabel","GSync"):"Drive not connected"):"");
-            status.setText(has?p.getString("status","Ready."):"");
-            connect.setEnabled(has&&!running); sync.setEnabled(has&&p.getBoolean("connected",false)&&!running);
-            stop.setEnabled(has);remove.setEnabled(has&&!running);logs.setEnabled(has);
+        try{
+            for(int i=0;i<shownIds.size();i++){
+                String id=shownIds.get(i);SharedPreferences item=store.pair(id);boolean selected=id.equals(current);
+                LinearLayout card=folderCards.get(i);card.setSelected(selected);
+                if(!Boolean.valueOf(selected).equals(card.getTag())){
+                    GradientDrawable d=rounded(selected?ACTIVE:CARD,selected?0xff4E9F8C:0);
+                    card.setBackground(new android.graphics.drawable.RippleDrawable(ColorStateList.valueOf(0x478AE9D0),d,rounded(Color.WHITE,0)));
+                    card.setTag(selected);
+                }
+                folderBadges.get(i).setText(SyncWorker.busy(id)?"Syncing…":!item.getBoolean("connected",false)?"Drive not connected":
+                    (item.getBoolean("twoWay",false)?"Two-way sync":"Upload only")+
+                    (item.getBoolean("automatic",false)?"  •  Automatic":"  •  Manual"));
+            }
+            details.setVisibility(has?View.VISIBLE:View.GONE);
+            all.setVisibility(shownIds.size()>1?View.VISIBLE:View.GONE);
             all.setEnabled(shownIds.stream().anyMatch(id->store.pair(id).getBoolean("connected",false)));
+            settingsPanel.setVisibility(has&&settingsOpen?View.VISIBLE:View.GONE);
+            settingsToggle.setText(settingsOpen?"Hide settings":"Pair settings");
+            picked.setText(has?label(p):"");
+            connected.setText(!has?"":!linked?"Google Drive not connected":
+                "Drive: "+p.getString("drivePath",p.contains("driveId")?
+                    p.getString("driveLabel","GSync"):"GSync / Folder backups"));
+            status.setText(has?p.getString("status","Ready."):"");
+            sync.setText(linked?(running?"Syncing…":"Sync now"):"Connect Google Drive");
+            sync.setEnabled(has&&!running);
+            connect.setEnabled(has&&!running);stop.setEnabled(has);remove.setEnabled(has&&!running);logs.setEnabled(has);
             twoWay.setEnabled(has&&!running);audio.setEnabled(has&&!running);automatic.setEnabled(has);wifi.setEnabled(has);
             twoWay.setChecked(has&&p.getBoolean("twoWay",false));audio.setChecked(has&&p.getBoolean("audio",false));
             automatic.setChecked(has&&p.getBoolean("automatic",false));wifi.setChecked(!has||p.getBoolean("wifi",true));

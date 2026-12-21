@@ -87,12 +87,12 @@ public final class SyncWorker extends Worker {
             }
             phase("Opening paired Drive folder");
             if(rootId==null) {
-                String id=drive.root(p.getString("driveLabel","GSync"),pair);
+                Drive.Destination destination=drive.pairFolder(p.getString("label","Android folder"),pair);
                 synchronized(CONFIG_LOCK) {
                     check();
-                    if(!p.edit().putString("driveId",id).commit()) throw new IOException("Couldn't save Drive folder");
+                    if(!p.edit().putString("driveId",destination.id).putString("drivePath",destination.path).commit()) throw new IOException("Couldn't save Drive folder");
                 }
-                rootId=id;
+                rootId=destination.id;
             } else {
                 JSONObject r=drive.get(rootId);
                 if(r.optBoolean("trashed") || !Drive.FOLDER.equals(r.optString("mimeType"))) {
@@ -114,6 +114,9 @@ public final class SyncWorker extends Worker {
                 +conflicts.size()+"  ·  Deletions held "+hold+emptyHint+
                 (conflicts.isEmpty() ? "" : "\nReview: "+String.join(", ",conflicts.stream().limit(6).toArray(String[]::new))));
             return Result.success();
+        } catch(Drive.LayoutError e) {
+            log("Stopped: Drive folder layout needs attention. No files were moved.");
+            note(e.getMessage()); return Result.failure();
         } catch(Relink e) {
             log("Stopped in "+stage+": consent needed or different Google account.");
             note("Reconnect Google Drive using the original account and approve the selected sync mode.");
@@ -218,8 +221,12 @@ public final class SyncWorker extends Worker {
         log("Android returned "+visible+" visible files ("+sounds+" audio) at depth "+depth+".");
         phase("Listing Drive folder #"+dirs);
         Map<String,List<JSONObject>> allRemote=new TreeMap<>();
-        for(JSONObject r:drive.children(remoteDir))
-            allRemote.computeIfAbsent(r.getString("name"),x->new ArrayList<>()).add(r);
+        Set<String> managedNames=new HashSet<>();
+        for(JSONObject r:drive.children(remoteDir)){
+            String childName=r.getString("name");
+            if(Drive.isPairContainer(r)){managedNames.add(childName);continue;}
+            allRemote.computeIfAbsent(childName,x->new ArrayList<>()).add(r);
+        }
         for(List<JSONObject> group:allRemote.values())for(JSONObject v:group)
             if(!Drive.FOLDER.equals(v.optString("mimeType"))&&!FileFilter.hidden(v.getString("name")))remoteFiles++;
         TreeSet<String> names=new TreeSet<>(allLocal.keySet()); names.addAll(allRemote.keySet());
@@ -228,6 +235,7 @@ public final class SyncWorker extends Worker {
             if(FileFilter.hidden(name)){hidden++;continue;}
             if(!safe(name)){skip++; continue;}
             String path=prefix+name;
+            if(managedNames.contains(name)){conflicts.add(path);log("A local name matches a reserved Drive folder; neither was changed.");continue;}
             List<Local> l=allLocal.getOrDefault(name,Collections.emptyList());
             List<JSONObject> r=allRemote.getOrDefault(name,Collections.emptyList());
             if(l.size()>1 || r.size()>1){conflicts.add(path); continue;}

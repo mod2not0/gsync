@@ -74,7 +74,7 @@ final class PairStore {
             if(existing!=null){select(existing);return existing;}
             List<String> ids=ids();
             String id=UUID.randomUUID().toString();
-            String driveLabel=ids.isEmpty() && !oldGSyncUsed() ? "GSync" : "GSync "+id.substring(0,8);
+            String driveLabel=DriveLayout.pairLabel(label,id);
             SharedPreferences.Editor edit=pair(id).edit().putString("tree",tree).putString("label",label)
                 .putString("pair",id).putString("driveLabel",driveLabel).putString("status","Ready after Drive sign-in.");
             for(String existingId:ids){
@@ -90,12 +90,10 @@ final class PairStore {
             ids.add(id);save(ids,id);return id;
         }
     }
-    private boolean oldGSyncUsed(){return index.getBoolean("hadPairs",false);}
     String remove(String id){
         synchronized(SyncWorker.CONFIG_LOCK){
             List<String> ids=ids();
             ids.remove(id);
-            if(!index.edit().putBoolean("hadPairs",true).commit()) throw new IllegalStateException("Couldn't save settings");
             save(ids,ids.isEmpty()?null:ids.get(0));
             String tree=pair(id).getString("tree",null);
             pair(id).edit().clear().commit();
