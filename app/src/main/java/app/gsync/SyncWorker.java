@@ -15,22 +15,23 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import org.json.*;
 
 public final class SyncWorker extends Worker {
     static final Object CONFIG_LOCK = new Object();
-    private static final AtomicBoolean BUSY=new AtomicBoolean();
+    private static volatile String activePair;
     private static final String TEMP=".gsync-";
     private final Context app;
     private final SharedPreferences p;
+    private final PairStore store;
     private final ContentResolver resolver;
     private volatile Drive drive;
     private String pair, account, rootId;
     private Uri tree;
     private JSONObject baseline;
-    private boolean twoWay;
-    private int up,down,hold,skip;
+    private boolean twoWay,audioOnly;
+    private int up,down,hold,skip,hidden,filtered,localFiles,localAudio,remoteFiles,dirs;
+    private String stage="setup";
     private final LinkedHashSet<String> conflicts=new LinkedHashSet<>();
     private static final class Relink extends IOException {}
     private static final class Local {
@@ -41,28 +42,36 @@ public final class SyncWorker extends Worker {
     public SyncWorker(@NonNull Context context,@NonNull WorkerParameters params) {
         super(context,params);
         app=context.getApplicationContext();
-        p=app.getSharedPreferences(MainActivity.PREFS,Context.MODE_PRIVATE);
+        store=new PairStore(app);
+        pair=getInputData().getString(MainActivity.PAIR_INPUT);
+        p=store.contains(pair)?store.pair(pair):null;
         resolver=app.getContentResolver();
     }
-    static boolean busy(){ return BUSY.get(); }
+    static boolean busy(String id){ return id!=null && id.equals(activePair); }
     @Override public void onStopped(){ Drive d=drive; if(d!=null) d.cancel(); }
     @NonNull @Override public Result doWork() {
-        if(!BUSY.compareAndSet(false,true)) return Result.retry();
+        synchronized(CONFIG_LOCK){
+            if(p==null || !store.contains(pair)) return Result.failure();
+            if(activePair!=null) return Result.retry();
+            activePair=pair;
+        }
         try{
             synchronized(CONFIG_LOCK) {
                 String t=p.getString("tree",null);
-                pair=p.getString("pair",null);
-                if(t==null || pair==null || !p.getBoolean("connected",false)) return Result.failure();
+                if(t==null || !p.getBoolean("connected",false)) return Result.failure();
                 tree=Uri.parse(t);
                 twoWay=p.getBoolean("twoWay",false);
+                audioOnly=p.getBoolean("audio",false);
                 baseline=new JSONObject(p.getString("baseline","{}"));
                 rootId=p.getString("driveId",null);
             }
-            note("Syncing…");
+            log("Start • "+(twoWay?"Two-Way":"Upload Only")+(audioOnly?" • audio only":" • all visible files"));
+            phase("Google authorization");
             AuthorizationResult grant=Tasks.await(Identity.getAuthorizationClient(app)
                 .authorize(MainActivity.request(twoWay)),30,TimeUnit.SECONDS);
             if(grant.hasResolution() || grant.getAccessToken()==null) throw new Relink();
             drive=new Drive(grant.getAccessToken());
+            phase("Checking Drive account");
             account=drive.account();
             synchronized(CONFIG_LOCK) {
                 check();
@@ -70,11 +79,13 @@ public final class SyncWorker extends Worker {
                 if(expected!=null && !expected.equals(account)) throw new Relink();
                 if(!p.edit().putString("account",account).commit()) throw new IOException("Couldn't pin Drive account");
             }
+            phase("Opening Android folder");
             Uri root=DocumentsContract.buildDocumentUriUsingTree(tree,DocumentsContract.getTreeDocumentId(tree));
             try(Cursor c=resolver.query(root,new String[]{Document.COLUMN_MIME_TYPE},null,null,null)) {
                 if(c==null || !c.moveToFirst() || !Document.MIME_TYPE_DIR.equals(c.getString(0)))
                     throw new SecurityException("Folder missing");
             }
+            phase("Opening paired Drive folder");
             if(rootId==null) {
                 String id=drive.root(p.getString("driveLabel","GSync"),pair);
                 synchronized(CONFIG_LOCK) {
@@ -85,23 +96,34 @@ public final class SyncWorker extends Worker {
             } else {
                 JSONObject r=drive.get(rootId);
                 if(r.optBoolean("trashed") || !Drive.FOLDER.equals(r.optString("mimeType"))) {
+                    log("Stopped: paired Drive folder is missing or in Trash.");
                     note("The GSync Drive folder is missing or in Trash. Restore it before syncing.");
                     return Result.failure();
                 }
             }
             reconcile(root,rootId,"",0);
             String when=LocalDateTime.now().format(DateTimeFormatter.ofPattern("dd MMM, HH:mm"));
-            note("Last sync: "+when+"\nUploaded "+up+"  ·  Downloaded "+down+"\nConflicts "
-                +conflicts.size()+"  ·  Deletions held "+hold+"  ·  Unsupported "+skip+
+            String summary="Phone: "+localFiles+" visible files ("+localAudio+" audio) • Drive: "+remoteFiles+
+                " visible files • Folders scanned: "+dirs+" • Hidden entries skipped: "+hidden+
+                " • Filtered: "+filtered+" • Unsupported: "+skip;
+            log(summary);
+            log("Finished • uploaded "+up+" • downloaded "+down+" • conflicts "+conflicts.size()+" • deletions held "+hold);
+            String emptyHint=localFiles==0?"\nNo visible phone files. If Recorder still plays them, export one to a shared folder and add it here."
+                :localAudio==0?"\nNo audio files visible in this phone folder.":"";
+            note("Last sync: "+when+"\nPhone files "+localFiles+" ("+localAudio+" audio)\nUploaded "+up+"  ·  Downloaded "+down+"\nConflicts "
+                +conflicts.size()+"  ·  Deletions held "+hold+emptyHint+
                 (conflicts.isEmpty() ? "" : "\nReview: "+String.join(", ",conflicts.stream().limit(6).toArray(String[]::new))));
             return Result.success();
         } catch(Relink e) {
+            log("Stopped in "+stage+": consent needed or different Google account.");
             note("Reconnect Google Drive using the original account and approve the selected sync mode.");
             return Result.failure();
         } catch(SecurityException e) {
+            log("Stopped in "+stage+": Android denied access.");
             note("Android folder access was lost. Choose the folder again.");
             return Result.failure();
         } catch(Drive.HttpError e) {
+            log("Drive error in "+stage+": HTTP "+e.code+(e.reason.isEmpty()?"":" ("+e.reason+")")+".");
             if(e.code==401 || e.code==403) {
                 note("Drive denied access (HTTP "+e.code+"). Check authorization, quota and Drive API setup.");
                 return Result.failure();
@@ -111,22 +133,38 @@ public final class SyncWorker extends Worker {
                 return Result.failure();
             }
             note("Drive returned HTTP "+e.code+". Completed copies are kept.");
-            return e.code==429 || e.code>=500 ? Result.retry() : Result.failure();
+            return e.code==429 || e.code>=500 ? retry() : Result.failure();
         } catch(java.util.concurrent.ExecutionException e) {
+            log("Stopped in "+stage+": Google Play services authorization failed.");
             note("Google authorization failed. Reconnect Drive or check OAuth setup.");
             return Result.failure();
         } catch(Exception e) {
-            if(!isStopped()) note("Sync interrupted. Completed copies are kept. Check the selected folders and try again.");
-            return isStopped() || e instanceof JSONException ? Result.failure() : Result.retry();
-        } finally { BUSY.set(false); }
+            if(!isStopped()){
+                log("Stopped in "+stage+": "+e.getClass().getSimpleName()+". Completed copies kept.");
+                note("Stopped at: "+stage+". Open View sync log for details.");
+            }
+            return isStopped() || e instanceof JSONException ? Result.failure() : retry();
+        } finally { synchronized(CONFIG_LOCK){activePair=null;} }
+    }
+    private Result retry(){return getRunAttemptCount()<4?Result.retry():Result.failure();}
+    private void log(String s){
+        synchronized(CONFIG_LOCK){
+            if(!isStopped() && store.contains(pair)) SyncLog.add(p,s);
+        }
+    }
+    private void phase(String s){
+        stage=s;
+        note(s+"…  ↑ "+up+"  ↓ "+down);
+        log(s);
     }
     private void check() throws IOException {
-        if(isStopped() || Thread.currentThread().isInterrupted() || !Objects.equals(pair,p.getString("pair",null))
-               || twoWay!=p.getBoolean("twoWay",false)) throw new InterruptedIOException();
+        if(isStopped() || Thread.currentThread().isInterrupted() || !store.contains(pair)
+               || twoWay!=p.getBoolean("twoWay",false) || audioOnly!=p.getBoolean("audio",false))
+            throw new InterruptedIOException();
     }
     private void note(String s){
         synchronized(CONFIG_LOCK){
-            if(!isStopped() && Objects.equals(pair,p.getString("pair",null)))
+            if(!isStopped() && store.contains(pair))
                 p.edit().putString("status",s).apply();
         }
     }
@@ -167,13 +205,27 @@ public final class SyncWorker extends Worker {
     private void reconcile(Uri localDir,String remoteDir,String prefix,int depth) throws Exception {
         check();
         if(depth>32){ skip++; return; }
+        dirs++;
+        phase("Reading phone folder #"+dirs);
         Map<String,List<Local>> allLocal=localChildren(localDir);
+        int visible=0, sounds=0;
+        for(List<Local> group:allLocal.values())for(Local f:group){
+            if(f.folder() || FileFilter.hidden(f.name())) continue;
+            visible++;
+            if(FileFilter.audio(f.name(),f.mime())) sounds++;
+        }
+        localFiles+=visible;localAudio+=sounds;
+        log("Android returned "+visible+" visible files ("+sounds+" audio) at depth "+depth+".");
+        phase("Listing Drive folder #"+dirs);
         Map<String,List<JSONObject>> allRemote=new TreeMap<>();
         for(JSONObject r:drive.children(remoteDir))
             allRemote.computeIfAbsent(r.getString("name"),x->new ArrayList<>()).add(r);
+        for(List<JSONObject> group:allRemote.values())for(JSONObject v:group)
+            if(!Drive.FOLDER.equals(v.optString("mimeType"))&&!FileFilter.hidden(v.getString("name")))remoteFiles++;
         TreeSet<String> names=new TreeSet<>(allLocal.keySet()); names.addAll(allRemote.keySet());
         for(String name:names){
             check();
+            if(FileFilter.hidden(name)){hidden++;continue;}
             if(!safe(name)){skip++; continue;}
             String path=prefix+name;
             List<Local> l=allLocal.getOrDefault(name,Collections.emptyList());
@@ -192,12 +244,14 @@ public final class SyncWorker extends Worker {
                 reconcile(nextLocal,nextRemote,path+"/",depth+1);
                 continue;
             }
+            if(audioOnly && !FileFilter.audio(name,lf!=null?lf.mime():rf.optString("mimeType"))){filtered++;continue;}
             String remote=rf==null ? null : rf.optString("sha256Checksum","");
             if(remote!=null && (remote.length()!=64 || rf.optString("mimeType").startsWith("application/vnd.google-apps."))){
                 if(lf!=null) conflicts.add(path); else if(twoWay) skip++;
                 continue;
             }
             if(lf==null && !twoWay) continue;
+            stage="Reading phone file";
             String local=lf==null ? null : digest(open(lf.uri()));
             String last=baseline.optString(path,null);
             switch(SyncPolicy.plan(local,remote,last,twoWay)){
@@ -206,17 +260,20 @@ public final class SyncWorker extends Worker {
                 case HOLD: hold++; break;
                 case IGNORE: break;
                 case UPLOAD:
-                    if(!upload(lf,rf,local,remote,remoteDir)) {conflicts.add(path); break;}
-                    remember(path,local);up++;break;
+                    phase("Uploading file #"+(up+1));
+                    if(!upload(lf,rf,local,remote,remoteDir)) {conflicts.add(path);log("Upload skipped: source or destination changed.");break;}
+                    remember(path,local);up++;log("Upload verified.");break;
                 case DOWNLOAD:
-                    if(!download(localDir,name,lf,rf,local,remote)) {conflicts.add(path); break;}
-                    remember(path,remote);down++;break;
+                    phase("Downloading file #"+(down+1));
+                    if(!download(localDir,name,lf,rf,local,remote)) {conflicts.add(path);log("Download skipped: source or destination changed.");break;}
+                    remember(path,remote);down++;log("Download verified.");break;
             }
         }
     }
     private boolean upload(Local f,JSONObject r,String hash,String oldHash,String parent) throws Exception {
         File tmp=File.createTempFile("gsync-up-",".data",app.getCacheDir());
         try {
+            stage="Staging phone file";
             try(InputStream in=open(f.uri()); OutputStream out=new FileOutputStream(tmp)){copy(in,out);}
             if(!hash.equals(digest(new FileInputStream(tmp)))) return false;
             check();
@@ -226,7 +283,9 @@ public final class SyncWorker extends Worker {
                    !oldHash.equals(current.optString("sha256Checksum")) ||
                    !contains(current.optJSONArray("parents"),parent)) return false;
             }
-            JSONObject saved=drive.upload(parent,f.name(),f.mime(),r==null ? null:r.getString("id"),tmp);
+            stage="Sending file to Drive";
+            log("Staged "+tmp.length()+" bytes; starting Drive transfer.");
+            JSONObject saved=drive.upload(parent,f.name(),f.mime(),r==null ? null:r.getString("id"),tmp, this::phase);
             if(!hash.equals(saved.optString("sha256Checksum"))) throw new IOException("Upload contents could not be verified");
             return true;
         } finally { tmp.delete(); }
@@ -236,7 +295,10 @@ public final class SyncWorker extends Worker {
         Uri staged=null, backup=null;
         boolean keepBackup=false;
         try{
+            stage="Retrieving Drive file";
             drive.download(r.getString("id"),tmp);
+            log("Received "+tmp.length()+" bytes from Drive.");
+            stage="Saving verified phone copy";
             if(!hash.equals(digest(new FileInputStream(tmp)))) return false;
             check();
             String type=r.optString("mimeType","application/octet-stream");

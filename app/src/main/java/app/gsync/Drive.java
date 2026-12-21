@@ -20,7 +20,20 @@ final class Drive {
     private final String token;
     static final class HttpError extends IOException {
         final int code;
-        HttpError(int c) { super("Google Drive HTTP "+c); code=c; }
+        final String reason;
+        HttpError(int c,String r) { super("Google Drive HTTP "+c);code=c;reason=r; }
+    }
+    private static HttpError error(Response r){
+        String reason="";
+        try{
+            JSONObject error=new JSONObject(r.peekBody(4096).string()).optJSONObject("error");
+            JSONArray entries=error==null?null:error.optJSONArray("errors");
+            if(entries!=null&&entries.length()>0){
+                String value=entries.getJSONObject(0).optString("reason");
+                if(value.matches("[A-Za-z][A-Za-z0-9_]{0,50}"))reason=value;
+            }
+        }catch(Exception ignored){}
+        return new HttpError(r.code(),reason);
     }
     Drive(String token) { this.token=token; }
     void cancel() { http.dispatcher().cancelAll(); }
@@ -33,7 +46,7 @@ final class Drive {
     }
     private JSONObject data(Request req) throws IOException, JSONException {
         try(Response r=http.newCall(req).execute()){
-            if(!r.isSuccessful()) throw new HttpError(r.code());
+            if(!r.isSuccessful()) throw error(r);
             if(r.body()==null) throw new IOException("Drive returned no data");
             return new JSONObject(r.body().string());
         }
@@ -75,7 +88,7 @@ final class Drive {
         if(!found.isEmpty()) return found.get(0).getString("id");
         return mkdir(null,name,pair).getString("id");
     }
-    JSONObject upload(String parent,String name,String type,String old,File source) throws IOException,JSONException {
+    JSONObject upload(String parent,String name,String type,String old,File source,java.util.function.Consumer<String> progress) throws IOException,JSONException {
         if(type==null || !type.matches("[A-Za-z0-9.+_-]+/[A-Za-z0-9.+_-]+")) type="application/octet-stream";
         JSONObject meta=new JSONObject();
         if(old==null) meta.put("name",name).put("parents",new JSONArray().put(parent));
@@ -86,16 +99,18 @@ final class Drive {
             .header("X-Upload-Content-Length",Long.toString(source.length()))
             .method(old==null ? "POST" : "PATCH",json(meta)).build();
         String session;
+        progress.accept("Opening Drive upload session");
         try(Response r=http.newCall(init).execute()){
-            if(!r.isSuccessful()) throw new HttpError(r.code());
+            if(!r.isSuccessful()) throw error(r);
             session=r.header("Location");
             if(session==null) throw new IOException("Drive didn't return an upload session");
         }
+        progress.accept("Uploading bytes to Drive");
         return data(request(session).put(RequestBody.create(source,MediaType.get(type))).build());
     }
     void download(String id,File to) throws IOException {
         try(Response r=http.newCall(request(API+"files/"+q(id)+"?alt=media").build()).execute()){
-            if(!r.isSuccessful()) throw new HttpError(r.code());
+            if(!r.isSuccessful()) throw error(r);
             if(r.body()==null) throw new IOException("Drive returned no file");
             try(InputStream in=r.body().byteStream(); OutputStream out=new FileOutputStream(to)){
                 SyncWorker.copy(in,out);

@@ -1,15 +1,20 @@
 # GSync
 
-An Android app for copying a selected phone folder and its subfolders to a dedicated folder in My Drive. It works directly with Google Drive and does not require a GSync server.
+An Android app for syncing multiple phone folders and their subfolders. Each folder pair has its own destination in My Drive, sync settings, status and log. It works directly with Google Drive and does not require a GSync server.
 
 | Mode | Behavior |
 | --- | --- |
 | Upload Only (default) | Back up new files and phone edits. Deleting a file on the phone never deletes the Drive copy. Independent edits in Drive are reported, not overwritten. |
 | Two-Way | Copy new files in either direction and apply edits made on one side since the last successful sync. If both versions changed, leave both intact. A known file or directory missing on one side is held for manual review; this version does **not** propagate deletions. |
 
-Pick a local folder in Android's file picker, tap **Connect Google Drive**, then use **Sync now**. For regular backups, turn on **Automatic sync**. Android schedules it roughly hourly, not on an exact clock. The default is to use unmetered networks only.
+Use **Add Android folder** for each folder, then select a pair from the dropdown. Use **Connect Google Drive**, then **Sync selected folder** or **Sync all folders**. Jobs run one pair at a time. Automatic sync and the network preference apply per pair; Android schedules periodic runs roughly hourly, not on an exact clock. Use **Audio files only** for recordings. Hidden entries such as .nomedia are skipped, not erased. Removing a pair does not delete the local folder or its Drive backup.
 
-GSync uses the app-scoped Drive permission for Upload Only. For Two-Way, it requests full Drive permission because the narrower scope can't reliably see files manually uploaded in the Drive UI. The app limits syncing to its own dedicated directory regardless of scope. The first local folder is paired to a newly created GSync directory; choosing a different local folder creates a separate destination. To restore the original pairing, don't unlink or clear its app data. This release handles regular files, not Google Docs, Sheets, Slides, or shortcuts. File data is staged in private app cache during a transfer, so have at least as much free space as your largest file. No fixed per-file size limit is imposed by GSync; Drive quota, network access and Android work time still apply.
+**View sync log** shows how many files Android made visible, plus the stage of each transfer and any Drive error details. It stores a short history on the phone and excludes filenames, paths, credentials and account identifiers. **Copy log** lets you choose if and where to share it. If GSync can see the folder but not its recordings, export a test recording from the Recorder or Phone app to a shared folder such as Documents/Recordings and add it as its own pair.
+
+### Upgrading
+Install a higher-version APK with the same package and signing certificate over the old APK. Version 0.2 migrates the current 0.1 folder pair, its Drive destination and account, and its sync settings. Android retains the existing folder grant during an in-place update. There is no automatic APK downloader.
+
+GSync uses the app-scoped Drive permission for Upload Only. For Two-Way, it requests full Drive permission because the narrower scope can't reliably see files manually uploaded in the Drive UI. The app limits syncing to its own dedicated directory regardless of scope. The first local folder is paired to a newly created GSync directory. Each additional pair has a separate destination. Clearing app data removes pair configuration, not your Drive files. This release handles regular files, not Google Docs, Sheets, Slides, or shortcuts. File data is staged in private app cache during a transfer, so have at least as much free space as your largest file. No fixed per-file size limit is imposed by GSync; Drive quota, network access and Android work time still apply.
 
 ## Google Cloud setup (required for sign-in)
 
@@ -22,7 +27,7 @@ See [Android authorization](https://developer.android.com/identity/authorization
 
 ## Build and verify
 
-Install JDK 17, Gradle 8.9, and Android SDK Platform 35. Run:
+Install JDK 17, Gradle 8.9, Android SDK Platform 35, and Android Build Tools 35.0.0. Run:
 
 ```sh
 gradle testDebugUnitTest assembleDebug signingReport
