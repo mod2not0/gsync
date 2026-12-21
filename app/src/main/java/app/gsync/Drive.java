@@ -1,0 +1,105 @@
+package app.gsync;
+
+import java.io.*;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import java.util.concurrent.TimeUnit;
+import okhttp3.*;
+import org.json.*;
+
+final class Drive {
+    static final String FOLDER="application/vnd.google-apps.folder";
+    static final String FILE_FIELDS="id,name,mimeType,sha256Checksum,trashed,parents";
+    private static final String API="https://www.googleapis.com/drive/v3/";
+    private static final MediaType JSON=MediaType.get("application/json; charset=utf-8");
+    private final OkHttpClient http = new OkHttpClient.Builder()
+        .connectTimeout(20,TimeUnit.SECONDS).readTimeout(45,TimeUnit.SECONDS)
+        .writeTimeout(45,TimeUnit.SECONDS).followRedirects(false).followSslRedirects(false)
+        .retryOnConnectionFailure(false).build();
+    private final String token;
+    static final class HttpError extends IOException {
+        final int code;
+        HttpError(int c) { super("Google Drive HTTP "+c); code=c; }
+    }
+    Drive(String token) { this.token=token; }
+    void cancel() { http.dispatcher().cancelAll(); }
+    private static String q(String s) { try { return URLEncoder.encode(s,"UTF-8"); } catch(Exception e) { throw new IllegalStateException(e); } }
+    private Request.Builder request(String url) {
+        HttpUrl u=HttpUrl.parse(url);
+        if(u==null || !u.isHttps() || !u.host().equals("www.googleapis.com") || u.port()!=443)
+            throw new IllegalArgumentException("Unexpected Drive URL");
+        return new Request.Builder().url(u).header("Authorization","Bearer "+token);
+    }
+    private JSONObject data(Request req) throws IOException, JSONException {
+        try(Response r=http.newCall(req).execute()){
+            if(!r.isSuccessful()) throw new HttpError(r.code());
+            if(r.body()==null) throw new IOException("Drive returned no data");
+            return new JSONObject(r.body().string());
+        }
+    }
+    private static RequestBody json(JSONObject o) { return RequestBody.create(o.toString(),JSON); }
+    String account() throws IOException,JSONException {
+        return data(request(API+"about?fields=user(permissionId)").build()).getJSONObject("user").getString("permissionId");
+    }
+    JSONObject get(String id) throws IOException,JSONException {
+        return data(request(API+"files/"+q(id)+"?fields="+q(FILE_FIELDS)).build());
+    }
+    List<JSONObject> list(String expression) throws IOException,JSONException {
+        ArrayList<JSONObject> items=new ArrayList<>();
+        String page="";
+        do {
+            JSONObject o=data(request(API+"files?spaces=drive&pageSize=1000&fields="+
+               q("nextPageToken,incompleteSearch,files("+FILE_FIELDS+")")+"&q="+q(expression)+
+               (page.isEmpty() ? "" : "&pageToken="+q(page))).build());
+            if(o.optBoolean("incompleteSearch",false)) throw new IOException("Incomplete Drive listing");
+            JSONArray a=o.getJSONArray("files");
+            for(int i=0;i<a.length();i++) items.add(a.getJSONObject(i));
+            page=o.optString("nextPageToken","");
+        } while(!page.isEmpty());
+        return items;
+    }
+    List<JSONObject> children(String parent) throws IOException, JSONException {
+        return list("trashed = false and '"+parent+"' in parents");
+    }
+    JSONObject mkdir(String parent,String name,String pair) throws IOException, JSONException {
+        JSONObject o=new JSONObject().put("name",name).put("mimeType",FOLDER);
+        if(parent!=null) o.put("parents",new JSONArray().put(parent));
+        if(pair!=null) o.put("appProperties",new JSONObject().put("gsyncPair",pair));
+        return data(request(API+"files?fields="+q(FILE_FIELDS)).post(json(o)).build());
+    }
+    String root(String name,String pair) throws IOException, JSONException {
+        List<JSONObject> found=list("trashed = false and 'root' in parents and mimeType = '"+FOLDER+
+           "' and appProperties has { key='gsyncPair' and value='"+pair+"' }");
+        if(found.size()>1) throw new IOException("Duplicate GSync folders");
+        if(!found.isEmpty()) return found.get(0).getString("id");
+        return mkdir(null,name,pair).getString("id");
+    }
+    JSONObject upload(String parent,String name,String type,String old,File source) throws IOException,JSONException {
+        if(type==null || !type.matches("[A-Za-z0-9.+_-]+/[A-Za-z0-9.+_-]+")) type="application/octet-stream";
+        JSONObject meta=new JSONObject();
+        if(old==null) meta.put("name",name).put("parents",new JSONArray().put(parent));
+        byte[] mime=type.getBytes(StandardCharsets.US_ASCII);
+        String url="https://www.googleapis.com/upload/drive/v3/files"+(old==null ? "" : "/"+q(old))
+            +"?uploadType=resumable&fields="+q(FILE_FIELDS);
+        Request init=request(url).header("X-Upload-Content-Type",new String(mime,StandardCharsets.US_ASCII))
+            .header("X-Upload-Content-Length",Long.toString(source.length()))
+            .method(old==null ? "POST" : "PATCH",json(meta)).build();
+        String session;
+        try(Response r=http.newCall(init).execute()){
+            if(!r.isSuccessful()) throw new HttpError(r.code());
+            session=r.header("Location");
+            if(session==null) throw new IOException("Drive didn't return an upload session");
+        }
+        return data(request(session).put(RequestBody.create(source,MediaType.get(type))).build());
+    }
+    void download(String id,File to) throws IOException {
+        try(Response r=http.newCall(request(API+"files/"+q(id)+"?alt=media").build()).execute()){
+            if(!r.isSuccessful()) throw new HttpError(r.code());
+            if(r.body()==null) throw new IOException("Drive returned no file");
+            try(InputStream in=r.body().byteStream(); OutputStream out=new FileOutputStream(to)){
+                SyncWorker.copy(in,out);
+            }
+        }
+    }
+}
