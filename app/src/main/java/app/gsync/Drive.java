@@ -58,8 +58,15 @@ final class Drive {
     JSONObject get(String id) throws IOException,JSONException {
         return data(request(API+"files/"+q(id)+"?fields="+q(FILE_FIELDS)).build());
     }
+    @FunctionalInterface interface ListedFile {
+        void accept(JSONObject file) throws IOException,JSONException;
+    }
     List<JSONObject> list(String expression) throws IOException,JSONException {
         ArrayList<JSONObject> items=new ArrayList<>();
+        forEachFile(expression,items::add);
+        return items;
+    }
+    private void forEachFile(String expression,ListedFile receive) throws IOException,JSONException {
         String page="";
         do {
             JSONObject o=data(request(API+"files?spaces=drive&pageSize=1000&fields="+
@@ -67,10 +74,12 @@ final class Drive {
                (page.isEmpty() ? "" : "&pageToken="+q(page))).build());
             if(o.optBoolean("incompleteSearch",false)) throw new IOException("Incomplete Drive listing");
             JSONArray a=o.getJSONArray("files");
-            for(int i=0;i<a.length();i++) items.add(a.getJSONObject(i));
+            for(int i=0;i<a.length();i++) receive.accept(a.getJSONObject(i));
             page=o.optString("nextPageToken","");
         } while(!page.isEmpty());
-        return items;
+    }
+    void forEachChild(String parent,ListedFile receive) throws IOException,JSONException {
+        forEachFile("trashed = false and "+quote(parent)+" in parents",receive);
     }
     List<JSONObject> children(String parent) throws IOException, JSONException {
         return list("trashed = false and '"+parent+"' in parents");

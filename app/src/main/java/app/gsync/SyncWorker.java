@@ -3,6 +3,9 @@ package app.gsync;
 import android.content.*;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Bundle;
+import android.os.CancellationSignal;
+import android.os.SystemClock;
 import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
 import androidx.annotation.NonNull;
@@ -28,7 +31,9 @@ public final class SyncWorker extends Worker {
     private volatile Drive drive;
     private String pair, account, rootId;
     private Uri tree;
-    private JSONObject baseline;
+    private SyncIndex index;
+    private volatile CancellationSignal phoneQuery;
+    private int conflictCount;
     private boolean twoWay,audioOnly;
     private int up,down,hold,skip,hidden,filtered,localFiles,localAudio,remoteFiles,dirs;
     private String stage="setup";
@@ -48,7 +53,11 @@ public final class SyncWorker extends Worker {
         resolver=app.getContentResolver();
     }
     static boolean busy(String id){ return id!=null && id.equals(activePair); }
-    @Override public void onStopped(){ Drive d=drive; if(d!=null) d.cancel(); }
+    @Override public void onStopped(){
+        CancellationSignal query=phoneQuery;
+        if(query!=null)query.cancel();
+        Drive d=drive; if(d!=null)d.cancel();
+    }
     @NonNull @Override public Result doWork() {
         synchronized(CONFIG_LOCK){
             if(p==null || !store.contains(pair)) return Result.failure();
@@ -62,7 +71,6 @@ public final class SyncWorker extends Worker {
                 tree=Uri.parse(t);
                 twoWay=p.getBoolean("twoWay",false);
                 audioOnly=p.getBoolean("audio",false);
-                baseline=new JSONObject(p.getString("baseline","{}"));
                 rootId=p.getString("driveId",null);
             }
             log("Start • "+(twoWay?"Two-Way":"Upload Only")+(audioOnly?" • audio only":" • all visible files"));
@@ -101,17 +109,24 @@ public final class SyncWorker extends Worker {
                     return Result.failure();
                 }
             }
+            index=new SyncIndex(app,pair,p.getString("baseline","{}"));
+            // Remove the legacy JSON from preferences only after the SQLite migration committed.
+            synchronized(CONFIG_LOCK){
+                check();
+                if(p.contains("baseline")&&!p.edit().remove("baseline").commit())
+                    throw new IOException("Couldn't finish importing sync state");
+            }
             reconcile(root,rootId,"",0);
             String when=LocalDateTime.now().format(DateTimeFormatter.ofPattern("dd MMM, HH:mm"));
             String summary="Phone: "+localFiles+" visible files ("+localAudio+" audio) • Drive: "+remoteFiles+
                 " visible files • Folders scanned: "+dirs+" • Hidden entries skipped: "+hidden+
                 " • Filtered: "+filtered+" • Unsupported: "+skip;
             log(summary);
-            log("Finished • uploaded "+up+" • downloaded "+down+" • conflicts "+conflicts.size()+" • deletions held "+hold);
+            log("Finished • uploaded "+up+" • downloaded "+down+" • conflicts "+conflictCount+" • deletions held "+hold);
             String emptyHint=localFiles==0?"\nNo visible phone files. If Recorder still plays them, export one to a shared folder and add it here."
                 :localAudio==0?"\nNo audio files visible in this phone folder.":"";
             note("Last sync: "+when+"\nPhone files "+localFiles+" ("+localAudio+" audio)\nUploaded "+up+"  ·  Downloaded "+down+"\nConflicts "
-                +conflicts.size()+"  ·  Deletions held "+hold+emptyHint+
+                +conflictCount+"  ·  Deletions held "+hold+emptyHint+
                 (conflicts.isEmpty() ? "" : "\nReview: "+String.join(", ",conflicts.stream().limit(6).toArray(String[]::new))));
             return Result.success();
         } catch(Drive.LayoutError e) {
@@ -147,7 +162,15 @@ public final class SyncWorker extends Worker {
                 note("Stopped at: "+stage+". Open View sync log for details.");
             }
             return isStopped() || e instanceof JSONException ? Result.failure() : retry();
-        } finally { synchronized(CONFIG_LOCK){activePair=null;} }
+        } finally {
+            try { if(index!=null)index.close(); }
+            finally {
+                synchronized(CONFIG_LOCK){
+                    activePair=null;
+                    if(!store.contains(pair))app.deleteDatabase(SyncIndex.fileName(pair));
+                }
+            }
+        }
     }
     private Result retry(){return getRunAttemptCount()<4?Result.retry():Result.failure();}
     private void log(String s){
@@ -171,112 +194,143 @@ public final class SyncWorker extends Worker {
                 p.edit().putString("status",s).apply();
         }
     }
-    private void remember(String path,String hash) throws IOException,JSONException {
-        if(hash.equals(baseline.optString(path))) return;
-        baseline.put(path,hash);
-        synchronized(CONFIG_LOCK) {
-            check();
-            if(!p.edit().putString("baseline",baseline.toString()).commit()) throw new IOException("Couldn't save sync state");
-        }
+    private void remember(String path,String hash) throws IOException {
+        check();
+        index.remember(path,hash);
     }
-    private boolean knownFolder(String path){
-        if(baseline.has(path+"/")) return true;
-        for(Iterator<String> i=baseline.keys();i.hasNext();) if(i.next().startsWith(path+"/")) return true;
-        return false;
+    private void conflict(String path) {
+        conflictCount++;
+        if(conflicts.size()<6)conflicts.add(path);
     }
     private static boolean safe(String name){
         return name!=null && !name.trim().isEmpty() && !name.equals(".") && !name.equals("..")
             && name.indexOf('/')<0 && name.indexOf((char)0)<0 && !name.startsWith(TEMP);
     }
-    private Map<String,List<Local>> localChildren(Uri parent) throws IOException {
+    @FunctionalInterface private interface LocalVisitor { void accept(Local file) throws IOException; }
+    private void scanPhone(Uri parent,boolean report,LocalVisitor visitor) throws IOException {
         Uri query=DocumentsContract.buildChildDocumentsUriUsingTree(tree,DocumentsContract.getDocumentId(parent));
-        Map<String,List<Local>> out=new TreeMap<>();
-        try(Cursor c=resolver.query(query,new String[]{Document.COLUMN_DOCUMENT_ID,
-                Document.COLUMN_DISPLAY_NAME,Document.COLUMN_MIME_TYPE},null,null,null)){
-            if(c==null) throw new IOException("Couldn't list phone folder");
-            while(c.moveToNext()){
-                check();
-                String id=c.getString(0),name=c.getString(1),type=c.getString(2);
-                if(id==null || name==null || type==null) throw new IOException("Incomplete phone folder listing");
-                Local f=new Local(DocumentsContract.buildDocumentUriUsingTree(tree,id),name,type,
-                        Document.MIME_TYPE_DIR.equals(type));
-                out.computeIfAbsent(name,x->new ArrayList<>()).add(f);
+        CancellationSignal signal=new CancellationSignal();
+        phoneQuery=signal;
+        long start=SystemClock.elapsedRealtime();
+        try{
+            check();
+            try(Cursor c=resolver.query(query,new String[]{Document.COLUMN_DOCUMENT_ID,
+                    Document.COLUMN_DISPLAY_NAME,Document.COLUMN_MIME_TYPE},null,null,null,signal)){
+                if(c==null)throw new IOException("Couldn't list phone folder");
+                if(report)log("Android query returned in "+(SystemClock.elapsedRealtime()-start)+" ms.");
+                int rows=0;
+                while(c.moveToNext()){
+                    check();
+                    String id=c.getString(0),name=c.getString(1),type=c.getString(2);
+                    if(id==null || name==null || type==null)throw new IOException("Incomplete phone folder listing");
+                    visitor.accept(new Local(DocumentsContract.buildDocumentUriUsingTree(tree,id),name,type,
+                            Document.MIME_TYPE_DIR.equals(type)));
+                    rows++;
+                    if(report && (rows==1 || rows%512==0))
+                        log("Android read "+rows+" folder entries in "+(SystemClock.elapsedRealtime()-start)+" ms.");
+                }
+                Bundle extras=c.getExtras();
+                if(extras.getBoolean(DocumentsContract.EXTRA_LOADING,false) ||
+                        extras.getString(DocumentsContract.EXTRA_ERROR)!=null)
+                    throw new IOException("Android did not finish listing this folder");
             }
-        }
-        return out;
+        } finally { phoneQuery=null; }
     }
     private void reconcile(Uri localDir,String remoteDir,String prefix,int depth) throws Exception {
         check();
-        if(depth>32){ skip++; return; }
-        dirs++;
-        phase("Reading phone folder #"+dirs);
-        Map<String,List<Local>> allLocal=localChildren(localDir);
-        int visible=0, sounds=0;
-        for(List<Local> group:allLocal.values())for(Local f:group){
-            if(f.folder() || FileFilter.hidden(f.name())) continue;
-            visible++;
-            if(FileFilter.audio(f.name(),f.mime())) sounds++;
-        }
-        localFiles+=visible;localAudio+=sounds;
-        log("Android returned "+visible+" visible files ("+sounds+" audio) at depth "+depth+".");
-        phase("Listing Drive folder #"+dirs);
-        Map<String,List<JSONObject>> allRemote=new TreeMap<>();
-        Set<String> managedNames=new HashSet<>();
-        for(JSONObject r:drive.children(remoteDir)){
-            String childName=r.getString("name");
-            if(Drive.isPairContainer(r)){managedNames.add(childName);continue;}
-            allRemote.computeIfAbsent(childName,x->new ArrayList<>()).add(r);
-        }
-        for(List<JSONObject> group:allRemote.values())for(JSONObject v:group)
-            if(!Drive.FOLDER.equals(v.optString("mimeType"))&&!FileFilter.hidden(v.getString("name")))remoteFiles++;
-        TreeSet<String> names=new TreeSet<>(allLocal.keySet()); names.addAll(allRemote.keySet());
-        for(String name:names){
+        if(depth>32){skip++;return;}
+        int folder=++dirs;
+        int beforeFiles=localFiles,beforeAudio=localAudio;
+        try {
+            phase("Reading phone folder #"+folder);
+            index.beginListing();
+            try {
+                scanPhone(localDir,true,f->{
+                    if(FileFilter.hidden(f.name())){hidden++;return;}
+                    if(!safe(f.name())){skip++;return;}
+                    if(!f.folder()){
+                        localFiles++;
+                        if(FileFilter.audio(f.name(),f.mime()))localAudio++;
+                    }
+                    index.entry(folder,f.name(),0,f.uri().toString(),f.mime());
+                });
+                index.completeListing();
+            } finally { index.endListing(); }
+            log("Android returned "+(localFiles-beforeFiles)+" visible files ("+(localAudio-beforeAudio)+" audio) at depth "+depth+".");
+            phase("Listing Drive folder #"+folder);
+            index.beginListing();
+            try {
+                drive.forEachChild(remoteDir,r->{
+                    check();
+                    String name=r.getString("name");
+                    if(FileFilter.hidden(name)){hidden++;return;}
+                    if(!safe(name)){skip++;return;}
+                    if(Drive.isPairContainer(r)){index.entry(folder,name,2,"","");return;}
+                    if(!Drive.FOLDER.equals(r.optString("mimeType")))remoteFiles++;
+                    index.entry(folder,name,1,r.toString(),r.optString("mimeType"));
+                });
+                index.completeListing();
+            } finally { index.endListing(); }
+            int[] batch={0};
+            FolderBatch.run(after->index.batch(folder,after),names->{
+                check();
+                stage="Syncing folder #"+folder+", batch "+(++batch[0]);
+                note(stage+"… ↑ "+up+"  ↓ "+down);
+                log(stage+" ("+names.size()+" names).");
+                for(String name:names)reconcileName(localDir,remoteDir,prefix,depth,folder,name);
+            });
+        } finally { index.clearListing(folder); }
+    }
+    private void reconcileName(Uri localDir,String remoteDir,String prefix,int depth,int folder,String name) throws Exception {
             check();
-            if(FileFilter.hidden(name)){hidden++;continue;}
-            if(!safe(name)){skip++; continue;}
             String path=prefix+name;
-            if(managedNames.contains(name)){conflicts.add(path);log("A local name matches a reserved Drive folder; neither was changed.");continue;}
-            List<Local> l=allLocal.getOrDefault(name,Collections.emptyList());
-            List<JSONObject> r=allRemote.getOrDefault(name,Collections.emptyList());
-            if(l.size()>1 || r.size()>1){conflicts.add(path); continue;}
-            Local lf=l.isEmpty()?null:l.get(0);
-            JSONObject rf=r.isEmpty()?null:r.get(0);
+            Local lf=null;
+            JSONObject rf=null;
+            for(SyncIndex.Entry entry:index.entries(folder,name)){
+                if(entry.side==2){if(lf!=null){conflict(path);log("A local name matches a reserved Drive folder; neither was changed.");}return;}
+                if(entry.side==0){
+                    if(lf!=null){conflict(path);return;}
+                    lf=new Local(Uri.parse(entry.item),name,entry.mime,Document.MIME_TYPE_DIR.equals(entry.mime));
+                } else {
+                    if(rf!=null){conflict(path);return;}
+                    rf=new JSONObject(entry.item);
+                }
+            }
             boolean dLocal=lf!=null && lf.folder(), dRemote=rf!=null && Drive.FOLDER.equals(rf.optString("mimeType"));
             if(dLocal || dRemote){
-                if(lf!=null && rf!=null && dLocal!=dRemote) {conflicts.add(path);continue;}
-                if(lf==null && !twoWay) continue;
-                if((lf==null || rf==null) && twoWay && knownFolder(path)){hold++;continue;}
+                if(lf!=null && rf!=null && dLocal!=dRemote) {conflict(path);return;}
+                if(lf==null && !twoWay) return;
+                if((lf==null || rf==null) && twoWay && index.knownFolder(path)){hold++;return;}
                 Uri nextLocal=lf!=null ? lf.uri() : create(localDir,Document.MIME_TYPE_DIR,name);
                 String nextRemote=rf!=null ? rf.getString("id") : drive.mkdir(remoteDir,name,null).getString("id");
                 remember(path+"/","folder");
                 reconcile(nextLocal,nextRemote,path+"/",depth+1);
-                continue;
+                return;
             }
-            if(audioOnly && !FileFilter.audio(name,lf!=null?lf.mime():rf.optString("mimeType"))){filtered++;continue;}
+            if(audioOnly && !FileFilter.audio(name,lf!=null?lf.mime():rf.optString("mimeType"))){filtered++;return;}
             String remote=rf==null ? null : rf.optString("sha256Checksum","");
             if(remote!=null && (remote.length()!=64 || rf.optString("mimeType").startsWith("application/vnd.google-apps."))){
-                if(lf!=null) conflicts.add(path); else if(twoWay) skip++;
-                continue;
+                if(lf!=null) conflict(path); else if(twoWay) skip++;
+                return;
             }
-            if(lf==null && !twoWay) continue;
+            if(lf==null && !twoWay) return;
             stage="Reading phone file";
             String local=lf==null ? null : digest(open(lf.uri()));
-            String last=baseline.optString(path,null);
+            String last=index.last(path);
             switch(SyncPolicy.plan(local,remote,last,twoWay)){
                 case SAME: remember(path,local); break;
-                case CONFLICT: conflicts.add(path); break;
+                case CONFLICT: conflict(path); break;
                 case HOLD: hold++; break;
                 case IGNORE: break;
                 case UPLOAD:
                     phase("Uploading file #"+(up+1));
-                    if(!upload(lf,rf,local,remote,remoteDir)) {conflicts.add(path);log("Upload skipped: source or destination changed.");break;}
+                    if(!upload(lf,rf,local,remote,remoteDir)) {conflict(path);log("Upload skipped: source or destination changed.");break;}
                     remember(path,local);up++;log("Upload verified.");break;
                 case DOWNLOAD:
                     phase("Downloading file #"+(down+1));
-                    if(!download(localDir,name,lf,rf,local,remote)) {conflicts.add(path);log("Download skipped: source or destination changed.");break;}
+                    if(!download(localDir,name,lf,rf,local,remote)) {conflict(path);log("Download skipped: source or destination changed.");break;}
                     remember(path,remote);down++;log("Download verified.");break;
             }
-        }
     }
     private boolean upload(Local f,JSONObject r,String hash,String oldHash,String parent) throws Exception {
         File tmp=File.createTempFile("gsync-up-",".data",app.getCacheDir());
@@ -317,7 +371,11 @@ public final class SyncWorker extends Worker {
             }
             if(!hash.equals(digest(open(staged)))) throw new IOException("Phone copy couldn't be verified");
             check();
-            List<Local> files=localChildren(parent).getOrDefault(name,Collections.emptyList());
+            List<Local> files=new ArrayList<>(2);
+            stage="Verifying phone destination";
+            scanPhone(parent,false,candidate->{
+                if(name.equals(candidate.name()) && files.size()<2)files.add(candidate);
+            });
             if(f==null ? !files.isEmpty() : files.size()!=1 || !files.get(0).uri().equals(f.uri()) ||
                     !oldHash.equals(digest(open(f.uri())))) return false;
             if(f!=null) {

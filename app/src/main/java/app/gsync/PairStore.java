@@ -97,6 +97,7 @@ final class PairStore {
             save(ids,ids.isEmpty()?null:ids.get(0));
             String tree=pair(id).getString("tree",null);
             pair(id).edit().clear().commit();
+            if(!SyncWorker.busy(id))context.deleteDatabase(SyncIndex.fileName(id));
             return tree;
         }
     }

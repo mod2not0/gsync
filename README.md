@@ -11,6 +11,11 @@ Use **Add Android folder** for each folder, then tap a folder card. Use **Connec
 
 **View log** shows how many files Android made visible, plus the stage of each transfer and any Drive error details. It stores a short history on the phone and excludes filenames, paths, credentials and account identifiers. **Copy log** lets you choose if and where to share it. If GSync can see the folder but not its recordings, export a test recording from the Recorder or Phone app to a shared folder such as Documents/Recordings and add it as its own pair.
 
+### Large folders
+The app indexes each folder on disk, then checks up to 128 distinct names at a time. It waits for complete listings before treating a name as missing or deciding that a name is unique. Each verified result is saved individually, so another run can compare against completed copies without uploading those copies again. A new run still lists the selected folder again to detect changes.
+
+If the log shows “Reading phone folder” without “Android query returned”, the Android storage provider has not returned the listing yet. If it returns but does not reach the first entry or never completes, try selecting a smaller, shared folder (for example a month of exported recordings). Batching cannot expose files the provider does not list.
+
 ### Upgrading
 Install a higher-version APK with the same package and signing certificate over the old APK. Version 0.2 migrates the current 0.1 folder pair, its Drive destination and account, and its sync settings. Android retains the existing folder grant during an in-place update. There is no automatic APK downloader.
 
